@@ -273,9 +273,13 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
     /// non-spacing mark, because the mark forms a single grapheme cluster with the
     /// preceding space and the split silently swallows the boundary.
     func bpe(token: String) -> [String] {
-        var symbols = token.unicodeScalars.map { String($0) }
+        bpeMerge(symbols: token.unicodeScalars.map { String($0) })
+    }
+
+    private func bpeMerge(symbols initialSymbols: [String]) -> [String] {
+        var symbols = initialSymbols
         if symbols.count <= 1 {
-            return symbols.isEmpty ? [] : [token]
+            return symbols
         }
 
         let initialCount = symbols.count
@@ -351,6 +355,10 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
 
     /// Tokenizes input text using the BPE algorithm.
     ///
+    /// Resolves each character against the vocabulary, optional byte fallback,
+    /// and unknown token handling before running BPE merges, matching
+    /// `huggingface/tokenizers` (`merge_word`).
+    ///
     /// - Parameter text: The input text to tokenize
     /// - Returns: An array of BPE token strings
     func tokenize(text: String) -> [String] {
@@ -358,20 +366,44 @@ class BPETokenizer: PreTrainedTokenizerModel, @unchecked Sendable {
         if ignoreMerges, tokensToIds[BinaryDistinctString(text)] != nil {
             return [text]
         }
-        var tokens: [String] = []
-        let bpeTokens = bpe(token: text)
-        for token in bpeTokens {
-            if tokensToIds[BinaryDistinctString(token)] != nil {
-                tokens.append(token)
-            } else {
-                let bytePieces = byteFallback ? hexaEncode(text: token) : []
-                if byteFallback && bytePieces.allSatisfy({ tokensToIds[BinaryDistinctString($0)] != nil }) {
-                    tokens.append(contentsOf: bytePieces)
+
+        var initialSymbols: [String] = []
+        initialSymbols.reserveCapacity(text.unicodeScalars.count)
+        var pendingUnk = false
+
+        for scalar in text.unicodeScalars {
+            let piece = String(scalar)
+            if tokensToIds[BinaryDistinctString(piece)] != nil {
+                if pendingUnk, let unknownToken {
+                    initialSymbols.append(unknownToken)
+                    pendingUnk = false
+                }
+                initialSymbols.append(piece)
+            } else if byteFallback {
+                let bytePieces = scalar.utf8.map { byteFallbackEncoderTable[Int($0)] }
+                if bytePieces.allSatisfy({ tokensToIds[BinaryDistinctString($0)] != nil }) {
+                    // Byte-fallback pieces do not flush a pending unknown run (matches `merge_word`).
+                    initialSymbols.append(contentsOf: bytePieces)
                 } else if let unknownToken {
-                    tokens.append(unknownToken)
+                    if fuseUnknownTokens {
+                        pendingUnk = true
+                    } else {
+                        initialSymbols.append(unknownToken)
+                    }
+                }
+            } else if let unknownToken {
+                if fuseUnknownTokens {
+                    pendingUnk = true
+                } else {
+                    initialSymbols.append(unknownToken)
                 }
             }
         }
-        return tokens
+
+        if pendingUnk, let unknownToken {
+            initialSymbols.append(unknownToken)
+        }
+
+        return bpeMerge(symbols: initialSymbols)
     }
 }
