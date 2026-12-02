@@ -191,7 +191,13 @@ class ByteFallbackDecoder: Decoder {
         func flushPendingBytes() {
             guard !byteTokens.isEmpty else { return }
             let codeUnits = byteTokens.map { UTF8.CodeUnit($0) }
-            newTokens.append(String(decoding: codeUnits, as: UTF8.self))
+            let decoded = String(decoding: codeUnits, as: UTF8.self)
+            if Array(decoded.utf8) == codeUnits {
+                newTokens.append(decoded)
+            } else {
+                // The run is not valid UTF-8: like Rust `tokenizers`, emit one U+FFFD per byte token.
+                newTokens.append(contentsOf: Array(repeating: "\u{FFFD}", count: codeUnits.count))
+            }
             byteTokens.removeAll()
         }
 
@@ -230,9 +236,11 @@ class StripDecoder: Decoder {
         self.stop = stop
     }
 
+    private var stripScalar: Unicode.Scalar? { content.unicodeScalars.first }
+
     func decode(tokens: [String]) -> [String] {
         tokens.map { token in
-            token.trimmingFromStart(upto: start).trimmingFromEnd(upto: stop)
+            token.trimmingFromStart(of: stripScalar, upto: start).trimmingFromEnd(of: stripScalar, upto: stop)
         }
     }
 }
@@ -263,25 +271,28 @@ class MetaspaceDecoder: Decoder {
     }
 }
 
-/// We could use firstIndex(where:), lastIndex(where:) for possibly better efficiency (and do both ends at once)
+/// Strips up to `upto` leading/trailing scalars equal to `scalar`. Works on Unicode scalars, not
+/// grapheme clusters, as Rust `tokenizers` does: a space followed by a combining mark is one `Character`.
 private extension String {
-    func trimmingFromStart(character: Character = " ", upto: Int) -> String {
-        var result = self
+    func trimmingFromStart(of scalar: Unicode.Scalar?, upto: Int) -> String {
+        guard let scalar else { return self }
+        var scalars = Substring(self).unicodeScalars
         var trimmed = 0
-        while trimmed < upto, result.first == character {
-            result.removeFirst()
+        while trimmed < upto, scalars.first == scalar {
+            scalars.removeFirst()
             trimmed += 1
         }
-        return result
+        return String(scalars)
     }
 
-    func trimmingFromEnd(character: Character = " ", upto: Int) -> String {
-        var result = self
+    func trimmingFromEnd(of scalar: Unicode.Scalar?, upto: Int) -> String {
+        guard let scalar else { return self }
+        var scalars = Substring(self).unicodeScalars
         var trimmed = 0
-        while trimmed < upto, result.last == character {
-            result.removeLast()
+        while trimmed < upto, scalars.last == scalar {
+            scalars.removeLast()
             trimmed += 1
         }
-        return result
+        return String(scalars)
     }
 }
