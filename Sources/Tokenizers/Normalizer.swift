@@ -104,7 +104,8 @@ class PrependNormalizer: Normalizer {
     }
 
     func normalize(text: String) -> String {
-        prepend + text
+        // Like Rust `tokenizers`, leave empty text empty instead of producing a lone prefix.
+        text.isEmpty ? text : prepend + text
     }
 }
 
