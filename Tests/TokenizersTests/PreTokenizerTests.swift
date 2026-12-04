@@ -40,13 +40,17 @@ struct PreTokenizerTests {
         )
         #expect(
             preTokenizer.preTokenize(text: "Hey friend!     How are you?!?") == [
-                "Hey friend", "!", "     How are you", "?!?",
+                "Hey friend", "!", "     How are you", "?", "!", "?",
             ]
         )
         #expect(
             preTokenizer.preTokenize(text: "   Hey,    friend,    what's up?  ") == [
                 "   Hey", ",", "    friend", ",", "    what", "'", "s up", "?", "  ",
             ]
+        )
+        // Every punctuation character is its own piece (`Isolated`), as in tokenizers 0.23.3.
+        #expect(
+            preTokenizer.preTokenize(text: "a-b--c...d") == ["a", "-", "b", "-", "-", "c", ".", ".", ".", "d"]
         )
     }
 

@@ -24,7 +24,7 @@ private let whitespacePreTokenizeRegex: NSRegularExpression = {
 
 /// Pre-compiled regex shared by ``PunctuationPreTokenizer``.
 private let punctuationPreTokenizeRegex: NSRegularExpression = {
-    let pattern = "[^\(punctuationRegex)]+|[\(punctuationRegex)]+"
+    let pattern = "[^\(punctuationRegex)]+|[\(punctuationRegex)]"
     return try! NSRegularExpression(pattern: pattern)
 }()
 
