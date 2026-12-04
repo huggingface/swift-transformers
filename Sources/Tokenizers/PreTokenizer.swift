@@ -354,15 +354,17 @@ class DigitsPreTokenizer: PreTokenizer {
 
 class SplitPreTokenizer: PreTokenizer {
     let pattern: StringSplitPattern?
+    let behavior: SplitPatternBehavior
     let invert: Bool
 
     required init(config: Config) throws {
         pattern = try StringSplitPattern.from(config: config)
+        behavior = config.behavior.string().flatMap(SplitPatternBehavior.init(rawValue:)) ?? .isolated
         invert = config.invert.boolean(or: false)
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
         guard let pattern else { return [text] }
-        return pattern.split(text, invert: invert)
+        return pattern.split(text, behavior: behavior, invert: invert)
     }
 }

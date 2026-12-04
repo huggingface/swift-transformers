@@ -176,6 +176,48 @@ struct PreTokenizerTests {
         )
     }
 
+    @Test("Split pre-tokenizer honors behavior and invert")
+    func splitBehaviorAndInvert() throws {
+        // Expected pieces from tokenizers 0.23.3 `Split(pattern, behavior, invert).pre_tokenize_str`.
+        let stringText = "a-b  c d"
+        let regexText = "x1y22z333 4"
+        let cases: [(behavior: String, invert: Bool, string: [String], regex: [String])] = [
+            ("Removed", false, ["a-b", "c", "d"], ["x", "y", "z", " "]),
+            ("Removed", true, [" ", " ", " "], ["1", "22", "333", "4"]),
+            ("Isolated", false, ["a-b", " ", " ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("Isolated", true, ["a-b", " ", " ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("MergedWithPrevious", false, ["a-b ", " ", "c ", "d"], ["x1", "y22", "z333", " 4"]),
+            ("MergedWithPrevious", true, ["a-b", " ", " c", " d"], ["x", "1y", "22z", "333 ", "4"]),
+            ("MergedWithNext", false, ["a-b", " ", " c", " d"], ["x", "1y", "22z", "333 ", "4"]),
+            ("MergedWithNext", true, ["a-b ", " ", "c ", "d"], ["x1", "y22", "z333", " 4"]),
+            ("Contiguous", false, ["a-b", "  ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("Contiguous", true, ["a-b", "  ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+        ]
+        for (behavior, invert, string, regex) in cases {
+            let stringSplit = try SplitPreTokenizer(
+                config: Config(["pattern": ["String": " "], "behavior": .init(behavior), "invert": .init(invert)])
+            )
+            #expect(stringSplit.preTokenize(text: stringText) == string, "String \(behavior) invert=\(invert)")
+            let regexSplit = try SplitPreTokenizer(
+                config: Config(["pattern": ["Regex": "\\d+"], "behavior": .init(behavior), "invert": .init(invert)])
+            )
+            #expect(regexSplit.preTokenize(text: regexText) == regex, "Regex \(behavior) invert=\(invert)")
+        }
+
+        // A pattern that can match the empty string: empty matches separate the pieces around them,
+        // except right after another match.
+        let emptyMatchCases: [(behavior: String, pieces: [String])] = [
+            ("Contiguous", ["a", ".", "b", "xx", "c"]),
+            ("MergedWithNext", ["a", ".", "b", "xxc"]),
+        ]
+        for (behavior, pieces) in emptyMatchCases {
+            let split = try SplitPreTokenizer(
+                config: Config(["pattern": ["Regex": "x*"], "behavior": .init(behavior), "invert": false])
+            )
+            #expect(split.preTokenize(text: "a.bxxc") == pieces, "x* \(behavior)")
+        }
+    }
+
     @Test("Split with a regex matches on code points, not grapheme clusters")
     func splitRegexCodePoints() throws {
         // Split pattern of ibm-granite/granite-embedding-97m-multilingual-r2. Expected pieces from tokenizers 0.23.2.

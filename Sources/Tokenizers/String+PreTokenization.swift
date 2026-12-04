@@ -2,17 +2,105 @@ import Foundation
 
 import struct Hub.Config
 
+/// How a ``SplitPreTokenizer`` treats the pieces matched by its pattern. Mirrors `SplitDelimiterBehavior` in `tokenizers`.
+enum SplitPatternBehavior: String {
+    case removed = "Removed"
+    case isolated = "Isolated"
+    case mergedWithPrevious = "MergedWithPrevious"
+    case mergedWithNext = "MergedWithNext"
+    case contiguous = "Contiguous"
+}
+
 enum StringSplitPattern {
     case regexp(regexp: NSRegularExpression)
     case string(pattern: String)
 
-    func split(_ text: String, invert: Bool = true) -> [String] {
+    /// Splits `text` into consecutive pieces, each flagged with whether it is a match of the pattern.
+    ///
+    /// Empty matches are kept as empty pieces, as in `tokenizers`, so they still separate their neighbors.
+    func segments(in text: String) -> [(text: String, isMatch: Bool)] {
+        let nsText = text as NSString
+        var result: [(text: String, isMatch: Bool)] = []
+        var start = 0
+        func add(_ range: NSRange) {
+            if start < range.location {
+                result.append((nsText.substring(with: NSRange(location: start, length: range.location - start)), false))
+            }
+            result.append((nsText.substring(with: range), true))
+            start = NSMaxRange(range)
+        }
         switch self {
         case let .regexp(regexp):
-            text.split(isolating: regexp)
-        case let .string(substring):
-            text.split(by: substring, options: [], includeSeparators: !invert)
+            // `NSRegularExpression` matches on code points, as `tokenizers` does. Like Oniguruma in `tokenizers`,
+            // skip an empty match where the previous match ended.
+            var previousEnd: Int?
+            regexp.enumerateMatches(in: text, range: NSRange(location: 0, length: nsText.length)) { match, _, _ in
+                guard let range = match?.range, range.length > 0 || range.location != previousEnd else { return }
+                add(range)
+                previousEnd = NSMaxRange(range)
+            }
+        case let .string(pattern):
+            let needle = pattern as NSString
+            if needle.length > 0 {
+                var searchRange = NSRange(location: 0, length: nsText.length)
+                while true {
+                    let found = nsText.range(of: pattern, options: .literal, range: searchRange)
+                    if found.location == NSNotFound { break }
+                    add(found)
+                    searchRange = NSRange(location: NSMaxRange(found), length: nsText.length - NSMaxRange(found))
+                }
+            }
         }
+        if start < nsText.length {
+            result.append((nsText.substring(from: start), false))
+        }
+        return result
+    }
+
+    /// Splits `text` the way the `Split` pre-tokenizer of `tokenizers` does.
+    ///
+    /// With `invert`, the matched and unmatched pieces swap roles before `behavior` is applied.
+    func split(_ text: String, behavior: SplitPatternBehavior = .isolated, invert: Bool = false) -> [String] {
+        let segments = segments(in: text).map { (text: $0.text, isMatch: $0.isMatch != invert) }
+        var result: [String] = []
+        switch behavior {
+        case .removed:
+            result = segments.filter { !$0.isMatch }.map(\.text)
+        case .isolated:
+            result = segments.map(\.text)
+        case .mergedWithPrevious:
+            var previousIsMatch = false
+            for (piece, isMatch) in segments {
+                if isMatch, !previousIsMatch, !result.isEmpty {
+                    result[result.count - 1] += piece
+                } else {
+                    result.append(piece)
+                }
+                previousIsMatch = isMatch
+            }
+        case .mergedWithNext:
+            var previousIsMatch = false
+            for (piece, isMatch) in segments.reversed() {
+                if isMatch, !previousIsMatch, !result.isEmpty {
+                    result[result.count - 1] = piece + result[result.count - 1]
+                } else {
+                    result.append(piece)
+                }
+                previousIsMatch = isMatch
+            }
+            result.reverse()
+        case .contiguous:
+            var previousIsMatch = false
+            for (piece, isMatch) in segments {
+                if isMatch == previousIsMatch, !result.isEmpty {
+                    result[result.count - 1] += piece
+                } else {
+                    result.append(piece)
+                }
+                previousIsMatch = isMatch
+            }
+        }
+        return result.filter { !$0.isEmpty }
     }
 
     static func from(config: Config) throws -> StringSplitPattern? {
