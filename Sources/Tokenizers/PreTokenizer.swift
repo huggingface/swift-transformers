@@ -316,16 +316,16 @@ class ByteLevelPreTokenizer: PreTokenizer {
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
+        guard !text.isEmpty else { return [] }
+        // `tokenizers` prepends the space once to the whole input, before the regex split.
+        let prefixed = (addPrefixSpace && text.unicodeScalars.first != " ") ? " " + text : text
         guard useRegex else {
-            let token = (addPrefixSpace && !text.hasPrefix(" ")) ? " " + text : text
-            return [byteEncodeToken(token)]
+            return [byteEncodeToken(prefixed)]
         }
 
         var result: [String] = []
-        enumerateRegexTokens(in: text, with: byteLevelPreTokenizeRegex) { token in
-            let prefixed =
-                (self.addPrefixSpace && !token.hasPrefix(" ")) ? " " + token : token
-            result.append(self.byteEncodeToken(prefixed))
+        enumerateRegexTokens(in: prefixed, with: byteLevelPreTokenizeRegex) { token in
+            result.append(self.byteEncodeToken(token))
         }
         return result
     }

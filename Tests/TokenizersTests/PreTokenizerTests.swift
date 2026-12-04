@@ -71,16 +71,16 @@ struct PreTokenizerTests {
         let preTokenizer2 = ByteLevelPreTokenizer(config: Config(["addPrefixSpace": true]))
 
         #expect(
-            preTokenizer2.preTokenize(text: "Hey friend!") == ["ĠHey", "Ġfriend", "Ġ!"]
+            preTokenizer2.preTokenize(text: "Hey friend!") == ["ĠHey", "Ġfriend", "!"]
         )
         #expect(
             preTokenizer2.preTokenize(text: "Hey friend!     How are you?!?") == [
-                "ĠHey", "Ġfriend", "Ġ!", "ĠĠĠĠ", "ĠHow", "Ġare", "Ġyou", "Ġ?!?",
+                "ĠHey", "Ġfriend", "!", "ĠĠĠĠ", "ĠHow", "Ġare", "Ġyou", "?!?",
             ]
         )
         #expect(
             preTokenizer2.preTokenize(text: "   Hey,    friend,    what's up?  ") == [
-                "ĠĠ", "ĠHey", "Ġ,", "ĠĠĠ", "Ġfriend", "Ġ,", "ĠĠĠ", "Ġwhat", "Ġ's", "Ġup", "Ġ?",
+                "ĠĠ", "ĠHey", ",", "ĠĠĠ", "Ġfriend", ",", "ĠĠĠ", "Ġwhat", "'s", "Ġup", "?",
                 "ĠĠ",
             ]
         )
@@ -216,6 +216,19 @@ struct PreTokenizerTests {
             )
             #expect(split.preTokenize(text: "a.bxxc") == pieces, "x* \(behavior)")
         }
+    }
+
+    @Test("ByteLevel adds the prefix space once per input, not once per regex match")
+    func byteLevelPrefixSpace() {
+        // Expected pieces from tokenizers 0.23.3 `ByteLevel(add_prefix_space=True).pre_tokenize_str`.
+        let withRegex = ByteLevelPreTokenizer(config: Config(["add_prefix_space": true, "use_regex": true]))
+        #expect(withRegex.preTokenize(text: "Hello, world!") == ["\u{0120}Hello", ",", "\u{0120}world", "!"])
+        #expect(withRegex.preTokenize(text: " Hello, world!") == ["\u{0120}Hello", ",", "\u{0120}world", "!"])
+        #expect(withRegex.preTokenize(text: "") == [])
+
+        let withoutRegex = ByteLevelPreTokenizer(config: Config(["add_prefix_space": true, "use_regex": false]))
+        #expect(withoutRegex.preTokenize(text: "Hello, world!") == ["\u{0120}Hello,\u{0120}world!"])
+        #expect(withoutRegex.preTokenize(text: "") == [])
     }
 
     @Test("Split with a regex matches on code points, not grapheme clusters")
