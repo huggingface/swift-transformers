@@ -24,7 +24,7 @@ private let whitespacePreTokenizeRegex: NSRegularExpression = {
 
 /// Pre-compiled regex shared by ``PunctuationPreTokenizer``.
 private let punctuationPreTokenizeRegex: NSRegularExpression = {
-    let pattern = "[^\(punctuationRegex)]+|[\(punctuationRegex)]+"
+    let pattern = "[^\(punctuationRegex)]+|[\(punctuationRegex)]"
     return try! NSRegularExpression(pattern: pattern)
 }()
 
@@ -316,16 +316,16 @@ class ByteLevelPreTokenizer: PreTokenizer {
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
+        guard !text.isEmpty else { return [] }
+        // `tokenizers` prepends the space once to the whole input, before the regex split.
+        let prefixed = (addPrefixSpace && text.unicodeScalars.first != " ") ? " " + text : text
         guard useRegex else {
-            let token = (addPrefixSpace && !text.hasPrefix(" ")) ? " " + text : text
-            return [byteEncodeToken(token)]
+            return [byteEncodeToken(prefixed)]
         }
 
         var result: [String] = []
-        enumerateRegexTokens(in: text, with: byteLevelPreTokenizeRegex) { token in
-            let prefixed =
-                (self.addPrefixSpace && !token.hasPrefix(" ")) ? " " + token : token
-            result.append(self.byteEncodeToken(prefixed))
+        enumerateRegexTokens(in: prefixed, with: byteLevelPreTokenizeRegex) { token in
+            result.append(self.byteEncodeToken(token))
         }
         return result
     }
@@ -354,15 +354,17 @@ class DigitsPreTokenizer: PreTokenizer {
 
 class SplitPreTokenizer: PreTokenizer {
     let pattern: StringSplitPattern?
+    let behavior: SplitPatternBehavior
     let invert: Bool
 
     required init(config: Config) throws {
         pattern = try StringSplitPattern.from(config: config)
+        behavior = config.behavior.string().flatMap(SplitPatternBehavior.init(rawValue:)) ?? .isolated
         invert = config.invert.boolean(or: false)
     }
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
         guard let pattern else { return [text] }
-        return pattern.split(text, invert: invert)
+        return pattern.split(text, behavior: behavior, invert: invert)
     }
 }

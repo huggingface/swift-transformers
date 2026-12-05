@@ -40,13 +40,17 @@ struct PreTokenizerTests {
         )
         #expect(
             preTokenizer.preTokenize(text: "Hey friend!     How are you?!?") == [
-                "Hey friend", "!", "     How are you", "?!?",
+                "Hey friend", "!", "     How are you", "?", "!", "?",
             ]
         )
         #expect(
             preTokenizer.preTokenize(text: "   Hey,    friend,    what's up?  ") == [
                 "   Hey", ",", "    friend", ",", "    what", "'", "s up", "?", "  ",
             ]
+        )
+        // Every punctuation character is its own piece (`Isolated`), as in tokenizers 0.23.3.
+        #expect(
+            preTokenizer.preTokenize(text: "a-b--c...d") == ["a", "-", "b", "-", "-", "c", ".", ".", ".", "d"]
         )
     }
 
@@ -71,16 +75,16 @@ struct PreTokenizerTests {
         let preTokenizer2 = ByteLevelPreTokenizer(config: Config(["addPrefixSpace": true]))
 
         #expect(
-            preTokenizer2.preTokenize(text: "Hey friend!") == ["ĠHey", "Ġfriend", "Ġ!"]
+            preTokenizer2.preTokenize(text: "Hey friend!") == ["ĠHey", "Ġfriend", "!"]
         )
         #expect(
             preTokenizer2.preTokenize(text: "Hey friend!     How are you?!?") == [
-                "ĠHey", "Ġfriend", "Ġ!", "ĠĠĠĠ", "ĠHow", "Ġare", "Ġyou", "Ġ?!?",
+                "ĠHey", "Ġfriend", "!", "ĠĠĠĠ", "ĠHow", "Ġare", "Ġyou", "?!?",
             ]
         )
         #expect(
             preTokenizer2.preTokenize(text: "   Hey,    friend,    what's up?  ") == [
-                "ĠĠ", "ĠHey", "Ġ,", "ĠĠĠ", "Ġfriend", "Ġ,", "ĠĠĠ", "Ġwhat", "Ġ's", "Ġup", "Ġ?",
+                "ĠĠ", "ĠHey", ",", "ĠĠĠ", "Ġfriend", ",", "ĠĠĠ", "Ġwhat", "'s", "Ġup", "?",
                 "ĠĠ",
             ]
         )
@@ -174,6 +178,61 @@ struct PreTokenizerTests {
                 "Hey", " friend", "!", "    ", " How", " are", " you", "?!?",
             ]
         )
+    }
+
+    @Test("Split pre-tokenizer honors behavior and invert")
+    func splitBehaviorAndInvert() throws {
+        // Expected pieces from tokenizers 0.23.3 `Split(pattern, behavior, invert).pre_tokenize_str`.
+        let stringText = "a-b  c d"
+        let regexText = "x1y22z333 4"
+        let cases: [(behavior: String, invert: Bool, string: [String], regex: [String])] = [
+            ("Removed", false, ["a-b", "c", "d"], ["x", "y", "z", " "]),
+            ("Removed", true, [" ", " ", " "], ["1", "22", "333", "4"]),
+            ("Isolated", false, ["a-b", " ", " ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("Isolated", true, ["a-b", " ", " ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("MergedWithPrevious", false, ["a-b ", " ", "c ", "d"], ["x1", "y22", "z333", " 4"]),
+            ("MergedWithPrevious", true, ["a-b", " ", " c", " d"], ["x", "1y", "22z", "333 ", "4"]),
+            ("MergedWithNext", false, ["a-b", " ", " c", " d"], ["x", "1y", "22z", "333 ", "4"]),
+            ("MergedWithNext", true, ["a-b ", " ", "c ", "d"], ["x1", "y22", "z333", " 4"]),
+            ("Contiguous", false, ["a-b", "  ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+            ("Contiguous", true, ["a-b", "  ", "c", " ", "d"], ["x", "1", "y", "22", "z", "333", " ", "4"]),
+        ]
+        for (behavior, invert, string, regex) in cases {
+            let stringSplit = try SplitPreTokenizer(
+                config: Config(["pattern": ["String": " "], "behavior": .init(behavior), "invert": .init(invert)])
+            )
+            #expect(stringSplit.preTokenize(text: stringText) == string, "String \(behavior) invert=\(invert)")
+            let regexSplit = try SplitPreTokenizer(
+                config: Config(["pattern": ["Regex": "\\d+"], "behavior": .init(behavior), "invert": .init(invert)])
+            )
+            #expect(regexSplit.preTokenize(text: regexText) == regex, "Regex \(behavior) invert=\(invert)")
+        }
+
+        // A pattern that can match the empty string: empty matches separate the pieces around them,
+        // except right after another match.
+        let emptyMatchCases: [(behavior: String, pieces: [String])] = [
+            ("Contiguous", ["a", ".", "b", "xx", "c"]),
+            ("MergedWithNext", ["a", ".", "b", "xxc"]),
+        ]
+        for (behavior, pieces) in emptyMatchCases {
+            let split = try SplitPreTokenizer(
+                config: Config(["pattern": ["Regex": "x*"], "behavior": .init(behavior), "invert": false])
+            )
+            #expect(split.preTokenize(text: "a.bxxc") == pieces, "x* \(behavior)")
+        }
+    }
+
+    @Test("ByteLevel adds the prefix space once per input, not once per regex match")
+    func byteLevelPrefixSpace() {
+        // Expected pieces from tokenizers 0.23.3 `ByteLevel(add_prefix_space=True).pre_tokenize_str`.
+        let withRegex = ByteLevelPreTokenizer(config: Config(["add_prefix_space": true, "use_regex": true]))
+        #expect(withRegex.preTokenize(text: "Hello, world!") == ["\u{0120}Hello", ",", "\u{0120}world", "!"])
+        #expect(withRegex.preTokenize(text: " Hello, world!") == ["\u{0120}Hello", ",", "\u{0120}world", "!"])
+        #expect(withRegex.preTokenize(text: "") == [])
+
+        let withoutRegex = ByteLevelPreTokenizer(config: Config(["add_prefix_space": true, "use_regex": false]))
+        #expect(withoutRegex.preTokenize(text: "Hello, world!") == ["\u{0120}Hello,\u{0120}world!"])
+        #expect(withoutRegex.preTokenize(text: "") == [])
     }
 
     @Test("Split with a regex matches on code points, not grapheme clusters")
