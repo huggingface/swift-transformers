@@ -10,6 +10,7 @@
 # ]
 # ///
 import argparse
+from itertools import islice
 from typing import Dict, Generator, List, Tuple
 
 import numpy as np
@@ -74,10 +75,13 @@ def generate(
     tokenizer: AutoTokenizer,
     max_new_tokens: int,
 ) -> str:
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens must be non-negative")
     prompt_tokens: np.ndarray = tokenizer(prompt, return_tensors="np").input_ids
     extend_tokens: List[int] = []
-    for i, token in enumerate(get_next_token(model, prompt_tokens=prompt_tokens.astype(np.int32))):
-        if token == tokenizer.eos_token_id or i == max_new_tokens:
+    tokens = get_next_token(model, prompt_tokens=prompt_tokens.astype(np.int32))
+    for token in islice(tokens, max_new_tokens):
+        if token == tokenizer.eos_token_id:
             break
         extend_tokens.append(token)
     return tokenizer.decode(prompt_tokens[0].tolist() + extend_tokens)
