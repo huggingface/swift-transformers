@@ -1,5 +1,5 @@
 import Foundation
-import XCTest
+import Testing
 
 @testable import Hub
 
@@ -12,8 +12,10 @@ import Glibc
 import Darwin
 #endif
 
-/// Tests that HubApi keeps tokens and private responses out of URLCache.
-final class URLCacheTests: XCTestCase {
+/// A URL cache keeps a request's headers and body in a file as plain text,
+/// so tokens and private responses must not reach one.
+@Suite("URL Cache Tests", .timeLimit(.minutes(2)))
+struct URLCacheTests {
     private static let host = URL(string: "https://example.com")!
 
     private func makeHubApi(
@@ -35,7 +37,8 @@ final class URLCacheTests: XCTestCase {
 
     // MARK: - Request construction
 
-    func testAnonymousRequestsAreUnchanged() async throws {
+    @Test("Anonymous GET and HEAD requests keep their headers and policy")
+    func anonymousRequestsAreUnchanged() async throws {
         let policies: [URLRequest.CachePolicy] = [
             .useProtocolCachePolicy,
             .reloadIgnoringLocalCacheData,
@@ -47,19 +50,20 @@ final class URLCacheTests: XCTestCase {
             defer { session.invalidateAndCancel() }
 
             let getRequest = try await hubApi.makeGetRequest(for: Self.host)
-            XCTAssertNil(getRequest.value(forHTTPHeaderField: "Authorization"))
-            XCTAssertNil(getRequest.value(forHTTPHeaderField: "Cache-Control"))
-            XCTAssertEqual(getRequest.cachePolicy, .useProtocolCachePolicy)
+            #expect(getRequest.value(forHTTPHeaderField: "Authorization") == nil)
+            #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == nil)
+            #expect(getRequest.cachePolicy == .useProtocolCachePolicy)
 
             let headRequest = try await hubApi.makeHeadRequest(for: Self.host, in: session.configuration)
-            XCTAssertEqual(headRequest.httpMethod, "HEAD")
-            XCTAssertNil(headRequest.value(forHTTPHeaderField: "Authorization"))
-            XCTAssertNil(headRequest.value(forHTTPHeaderField: "Cache-Control"))
-            XCTAssertEqual(headRequest.cachePolicy, .useProtocolCachePolicy)
+            #expect(headRequest.httpMethod == "HEAD")
+            #expect(headRequest.value(forHTTPHeaderField: "Authorization") == nil)
+            #expect(headRequest.value(forHTTPHeaderField: "Cache-Control") == nil)
+            #expect(headRequest.cachePolicy == .useProtocolCachePolicy)
         }
     }
 
-    func testAuthenticatedRequestsAvoidURLCache() async throws {
+    @Test("Authenticated GET and HEAD requests avoid the URL cache")
+    func authenticatedRequestsAvoidURLCache() async throws {
         let policies: [URLRequest.CachePolicy] = [
             .useProtocolCachePolicy,
             .reloadIgnoringLocalCacheData,
@@ -70,59 +74,64 @@ final class URLCacheTests: XCTestCase {
             defer { session.invalidateAndCancel() }
 
             let getRequest = try await hubApi.makeGetRequest(for: Self.host)
-            XCTAssertEqual(getRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
-            XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Authorization"), "Bearer hf_secret")
+            #expect(getRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+            #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+            #expect(getRequest.value(forHTTPHeaderField: "Authorization") == "Bearer hf_secret")
 
             let headRequest = try await hubApi.makeHeadRequest(for: Self.host, in: session.configuration)
-            XCTAssertEqual(headRequest.httpMethod, "HEAD")
-            XCTAssertEqual(headRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
-            XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Authorization"), "Bearer hf_secret")
+            #expect(headRequest.httpMethod == "HEAD")
+            #expect(headRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+            #expect(headRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+            #expect(headRequest.value(forHTTPHeaderField: "Authorization") == "Bearer hf_secret")
         }
     }
 
-    func testSessionCredentialHeadersAvoidURLCache() async throws {
-        for header in ["Authorization", "authorization", "Cookie", "cookie"] {
-            let (hubApi, session) = makeHubApi(token: "") {
-                $0.httpAdditionalHeaders = [header: "hf_secret"]
-            }
-            defer { session.invalidateAndCancel() }
-
-            let getRequest = try await hubApi.makeGetRequest(for: Self.host)
-            XCTAssertEqual(getRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
-
-            let headRequest = try await hubApi.makeHeadRequest(for: Self.host, in: session.configuration)
-            XCTAssertEqual(headRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+    @Test(
+        "Session credential headers count as credentials",
+        arguments: ["Authorization", "authorization", "Cookie", "cookie"]
+    )
+    func sessionCredentialHeadersAvoidURLCache(header: String) async throws {
+        let (hubApi, session) = makeHubApi(token: "") {
+            $0.httpAdditionalHeaders = [header: "hf_secret"]
         }
+        defer { session.invalidateAndCancel() }
+
+        let getRequest = try await hubApi.makeGetRequest(for: Self.host)
+        #expect(getRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+
+        let headRequest = try await hubApi.makeHeadRequest(for: Self.host, in: session.configuration)
+        #expect(headRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(headRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
     }
 
-    func testURLCredentialsAvoidURLCache() async throws {
-        for userInfo in ["hf_secret", "user:hf_secret", ":hf_secret"] {
-            let url = try XCTUnwrap(URL(string: "https://\(userInfo)@example.com/file"))
-            let (hubApi, session) = makeHubApi(token: "")
-            defer { session.invalidateAndCancel() }
+    @Test(
+        "A user or password in the URL counts as credentials",
+        arguments: ["hf_secret", "user:hf_secret", ":hf_secret"]
+    )
+    func urlCredentialsAvoidURLCache(userInfo: String) async throws {
+        let url = try #require(URL(string: "https://\(userInfo)@example.com/file"))
+        let (hubApi, session) = makeHubApi(token: "")
+        defer { session.invalidateAndCancel() }
 
-            let getRequest = try await hubApi.makeGetRequest(for: url)
-            XCTAssertEqual(getRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        let getRequest = try await hubApi.makeGetRequest(for: url)
+        #expect(getRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
 
-            let headRequest = try await hubApi.makeHeadRequest(for: url, in: session.configuration)
-            XCTAssertEqual(headRequest.cachePolicy, .reloadIgnoringLocalCacheData)
-            XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Cache-Control"), "no-store")
-        }
+        let headRequest = try await hubApi.makeHeadRequest(for: url, in: session.configuration)
+        #expect(headRequest.cachePolicy == .reloadIgnoringLocalCacheData)
+        #expect(headRequest.value(forHTTPHeaderField: "Cache-Control") == "no-store")
     }
 
-    func testExistingCacheControlDirectivesArePreserved() async throws {
+    @Test("Existing Cache-Control directives are preserved")
+    func existingCacheControlDirectivesArePreserved() async throws {
         let (hubApi, session) = makeHubApi(token: "hf_secret") {
             $0.httpAdditionalHeaders = ["cache-control": "max-stale=60"]
         }
         defer { session.invalidateAndCancel() }
 
         let getRequest = try await hubApi.makeGetRequest(for: Self.host)
-        XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Cache-Control"), "max-stale=60, no-store")
+        #expect(getRequest.value(forHTTPHeaderField: "Cache-Control") == "max-stale=60, no-store")
 
         let (reloadHubApi, reloadSession) = makeHubApi(token: "hf_secret") {
             $0.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -130,10 +139,11 @@ final class URLCacheTests: XCTestCase {
         defer { reloadSession.invalidateAndCancel() }
 
         let reloadRequest = try await reloadHubApi.makeGetRequest(for: Self.host)
-        XCTAssertEqual(reloadRequest.value(forHTTPHeaderField: "Cache-Control"), "no-cache, no-store")
+        #expect(reloadRequest.value(forHTTPHeaderField: "Cache-Control") == "no-cache, no-store")
     }
 
-    func testReturnCacheDataDontLoadClearsCredentialsOnApplePlatforms() async throws {
+    @Test("returnCacheDataDontLoad clears credentials on Apple platforms")
+    func returnCacheDataDontLoadClearsCredentialsOnApplePlatforms() async throws {
         let (hubApi, session) = makeHubApi(token: "hf_secret") {
             $0.requestCachePolicy = .returnCacheDataDontLoad
         }
@@ -142,16 +152,16 @@ final class URLCacheTests: XCTestCase {
         let getRequest = try await hubApi.makeGetRequest(for: Self.host)
         let headRequest = try await hubApi.makeHeadRequest(for: Self.host, in: session.configuration)
         #if canImport(FoundationNetworking)
-        XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Authorization"), "Bearer hf_secret")
-        XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Authorization"), "Bearer hf_secret")
+        #expect(getRequest.value(forHTTPHeaderField: "Authorization") == "Bearer hf_secret")
+        #expect(headRequest.value(forHTTPHeaderField: "Authorization") == "Bearer hf_secret")
         #else
-        XCTAssertEqual(getRequest.cachePolicy, .returnCacheDataDontLoad)
-        XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Authorization"), "")
-        XCTAssertEqual(getRequest.value(forHTTPHeaderField: "Cookie"), "")
+        #expect(getRequest.cachePolicy == .returnCacheDataDontLoad)
+        #expect(getRequest.value(forHTTPHeaderField: "Authorization") == "")
+        #expect(getRequest.value(forHTTPHeaderField: "Cookie") == "")
 
-        XCTAssertEqual(headRequest.cachePolicy, .returnCacheDataDontLoad)
-        XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Authorization"), "")
-        XCTAssertEqual(headRequest.value(forHTTPHeaderField: "Cookie"), "")
+        #expect(headRequest.cachePolicy == .returnCacheDataDontLoad)
+        #expect(headRequest.value(forHTTPHeaderField: "Authorization") == "")
+        #expect(headRequest.value(forHTTPHeaderField: "Cookie") == "")
         #endif
     }
 
@@ -182,8 +192,10 @@ final class URLCacheTests: XCTestCase {
             return URLSession(configuration: configuration)
         }
 
-        /// Flushes pending URLCache writes by storing a known marker response and waiting
-        /// until the cache files on disk stabilize and contain that marker.
+        /// Returns every byte in the cache's files, once all earlier responses are in them.
+        ///
+        /// `URLSession` writes responses in the background and in any order,
+        /// so this waits for a response of its own, and then until the files stop changing.
         @discardableResult
         func contents() async throws -> Data {
             let server = try LocalHTTPServer { _ in
@@ -201,16 +213,15 @@ final class URLCacheTests: XCTestCase {
             defer { session.invalidateAndCancel() }
             _ = try await session.data(for: request)
 
-            var previous = Data()
-            for _ in 0..<20 {
-                try await Task.sleep(nanoseconds: 250_000_000)
+            var contents = Data()
+            while true {
+                try await Task.sleep(for: .seconds(1))
                 let latest = allBytes()
-                if latest == previous, latest.range(of: Data(marker.utf8)) != nil {
+                if latest == contents, latest.range(of: Data(marker.utf8)) != nil {
                     return latest
                 }
-                previous = latest
+                contents = latest
             }
-            return allBytes()
         }
 
         private func allBytes() -> Data {
@@ -225,7 +236,8 @@ final class URLCacheTests: XCTestCase {
         }
     }
 
-    func testAuthenticatedHttpGetAndHeadStayOutOfDiskURLCache() async throws {
+    @Test("Authenticated httpGet and httpHead stay out of the disk URL cache")
+    func authenticatedHttpGetAndHeadStayOutOfDiskURLCache() async throws {
         let server = try LocalHTTPServer { request in
             if request.headers["if-none-match"] != nil {
                 return .init(status: 304, headers: ["ETag": "\"etag\""])
@@ -278,7 +290,8 @@ final class URLCacheTests: XCTestCase {
         _ = try await anonymousHub.getFilenames(from: "org/private-model")
         _ = try await anonymousHub.httpGet(for: server.url.appending(path: "api/resolve-cache/models/org/private-model/commit/file.json"))
         _ = try await anonymousHub.getFileMetadata(url: server.url.appending(path: "org/private-model/resolve/main/file.json"))
-        try await tempCache.contents()
+        let warmupBytes = try await tempCache.contents()
+        #expect(warmupBytes.range(of: Data("public_body_data".utf8)) != nil)
 
         // Now send authenticated requests for the same URLs + whoami.
         let authSession = tempCache.makeSession()
@@ -290,31 +303,32 @@ final class URLCacheTests: XCTestCase {
             urlSession: authSession
         )
         let whoami = try await authHub.whoami()
-        XCTAssertEqual(whoami.name.string(), "private_user_secret")
+        #expect(whoami.name.string() == "private_user_secret")
 
         let files = try await authHub.getFilenames(from: "org/private-model")
-        XCTAssertEqual(files, ["private_weights_secret.safetensors"])
+        #expect(files == ["private_weights_secret.safetensors"])
 
         let metadata = try await authHub.getFileMetadata(
             url: server.url.appending(path: "org/private-model/resolve/main/file.json")
         )
-        XCTAssertEqual(metadata.etag, "etag")
+        #expect(metadata.etag == "etag")
 
         // Verify the redirected HEAD kept its method and no-store header.
         let redirectedHead = server.requests.last { $0.path == "/api/resolve-cache/models/org/private-model/commit/file.json" }
-        XCTAssertEqual(redirectedHead?.method, "HEAD")
-        XCTAssertEqual(redirectedHead?.headers["cache-control"], "no-store")
+        #expect(redirectedHead?.method == "HEAD")
+        #expect(redirectedHead?.headers["cache-control"] == "no-store")
 
         let diskBytes = try await tempCache.contents()
         for secret in ["hf_super_secret_token", "private_user_secret", "private_weights_secret.safetensors"] {
-            XCTAssertNil(
-                diskBytes.range(of: Data(secret.utf8)),
+            #expect(
+                diskBytes.range(of: Data(secret.utf8)) == nil,
                 "URLCache on disk must not contain '\(secret)'"
             )
         }
     }
 
-    func testAnonymousHttpGetCanStillUseURLCache() async throws {
+    @Test("Anonymous httpGet can still use the URL cache")
+    func anonymousHttpGetCanStillUseURLCache() async throws {
         let server = try LocalHTTPServer { request in
             if request.headers["if-none-match"] != nil {
                 return .init(status: 304, headers: ["ETag": "\"etag\""])
@@ -334,7 +348,7 @@ final class URLCacheTests: XCTestCase {
         let url = server.url.appending(path: "public.json")
 
         let (first, _) = try await hubApi.httpGet(for: url)
-        XCTAssertEqual(String(decoding: first, as: UTF8.self), #"{"ok":true}"#)
+        #expect(String(decoding: first, as: UTF8.self) == #"{"ok":true}"#)
         try await tempCache.contents()
 
         // Second request with returnCacheDataDontLoad should succeed from cache with server stopped.
@@ -343,7 +357,7 @@ final class URLCacheTests: XCTestCase {
         defer { offlineSession.invalidateAndCancel() }
         let offlineHub = HubApi(cache: nil, hfToken: "", endpoint: server.url.absoluteString, urlSession: offlineSession)
         let (cached, _) = try await offlineHub.httpGet(for: url)
-        XCTAssertEqual(String(decoding: cached, as: UTF8.self), #"{"ok":true}"#)
+        #expect(String(decoding: cached, as: UTF8.self) == #"{"ok":true}"#)
     }
     #endif
 }
