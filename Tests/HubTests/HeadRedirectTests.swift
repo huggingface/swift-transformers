@@ -55,11 +55,13 @@ final class HeadRedirectTests: XCTestCase {
         }
         defer { server.stop() }
 
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
         let hubApi = HubApi(
             cache: nil,
             hfToken: "hf_secret",
             endpoint: server.url.absoluteString,
-            redirectSessionConfiguration: .ephemeral
+            urlSession: session
         )
 
         let metadata = try await hubApi.getFileMetadata(
@@ -111,11 +113,13 @@ final class HeadRedirectTests: XCTestCase {
         }
         defer { hubServer.stop() }
 
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
         let hubApi = HubApi(
             cache: nil,
             hfToken: "hf_secret",
             endpoint: hubServer.url.absoluteString,
-            redirectSessionConfiguration: .ephemeral
+            urlSession: session
         )
 
         let absoluteMetadata = try await hubApi.getFileMetadata(
@@ -154,11 +158,13 @@ final class HeadRedirectTests: XCTestCase {
         }
         defer { hubServer.stop() }
 
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
         let hubApi = HubApi(
             cache: nil,
             hfToken: "hf_secret",
             endpoint: hubServer.url.absoluteString,
-            redirectSessionConfiguration: .ephemeral
+            urlSession: session
         )
         let targetURL = hubServer.url.appending(path: "old-org/model/resolve/main/weights.bin")
 

@@ -100,7 +100,10 @@ public struct HubApi: Sendable {
     var useOfflineMode: Bool?
     private let hostURL: URL
     private let tokenProvider: TokenProvider
+    private let urlSession: URLSession
+    #if canImport(FoundationNetworking)
     private let customRedirectSession: ManagedRedirectSession?
+    #endif
     private let foregroundCachedClient: HubClient
     private let foregroundUncachedClient: HubClient
     #if !canImport(FoundationNetworking)
@@ -159,7 +162,8 @@ public struct HubApi: Sendable {
             endpoint: endpoint,
             useBackgroundSession: useBackgroundSession,
             useOfflineMode: useOfflineMode,
-            redirectSessionConfiguration: nil
+            urlSession: .shared,
+            useCustomRedirectSession: false
         )
     }
 
@@ -170,7 +174,29 @@ public struct HubApi: Sendable {
         endpoint: String? = nil,
         useBackgroundSession: Bool = false,
         useOfflineMode: Bool? = nil,
-        redirectSessionConfiguration: URLSessionConfiguration?
+        urlSession: URLSession
+    ) {
+        self.init(
+            downloadBase: downloadBase,
+            cache: cache,
+            hfToken: hfToken,
+            endpoint: endpoint,
+            useBackgroundSession: useBackgroundSession,
+            useOfflineMode: useOfflineMode,
+            urlSession: urlSession,
+            useCustomRedirectSession: true
+        )
+    }
+
+    private init(
+        downloadBase: URL?,
+        cache: HubCache?,
+        hfToken: String?,
+        endpoint: String?,
+        useBackgroundSession: Bool,
+        useOfflineMode: Bool?,
+        urlSession: URLSession,
+        useCustomRedirectSession: Bool
     ) {
         tokenProvider =
             if let hfToken {
@@ -178,7 +204,13 @@ public struct HubApi: Sendable {
             } else {
                 .environment
             }
-        self.customRedirectSession = redirectSessionConfiguration.map { ManagedRedirectSession(configuration: $0) }
+        self.urlSession = urlSession
+        #if canImport(FoundationNetworking)
+        self.customRedirectSession =
+            useCustomRedirectSession
+            ? ManagedRedirectSession(configuration: urlSession.configuration)
+            : nil
+        #endif
         if let downloadBase {
             self.downloadBase = downloadBase
         } else {
@@ -460,13 +492,10 @@ public extension HubApi {
     /// - Returns: A tuple containing the response data and HTTP response
     /// - Throws: HubClientError for authentication, network, or HTTP errors
     func httpGet(for url: URL) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: url)
-        if let token = try await tokenProvider.getToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        let request = try await makeGetRequest(for: url)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await urlSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw Hub.HubClientError.unexpectedError
             }
@@ -497,13 +526,6 @@ public extension HubApi {
     /// - Returns: The HTTP response containing headers and status code
     /// - Throws: HubClientError if the page does not exist or is not accessible
     func httpHead(for url: URL) async throws -> HTTPURLResponse {
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        if let token = try await tokenProvider.getToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-
         #if canImport(FoundationNetworking)
         let redirectTarget: (session: URLSession, delegate: LinuxRedirectDelegate)
         if let customRedirectSession {
@@ -511,14 +533,15 @@ public extension HubApi {
         } else {
             redirectTarget = await Self.redirectSession.get()
         }
+        let request = try await makeHeadRequest(for: url, in: redirectTarget.session.configuration)
         let response = try await Self.headResponse(
             for: request,
             using: redirectTarget.session,
             delegate: redirectTarget.delegate
         )
         #else
-        let session = customRedirectSession?.session ?? .shared
-        let response = try await Self.headResponse(for: request, using: session)
+        let request = try await makeHeadRequest(for: url, in: urlSession.configuration)
+        let response = try await Self.headResponse(for: request, using: urlSession)
         #endif
 
         switch response.statusCode {
@@ -1466,19 +1489,6 @@ private final class RelativeRedirectTaskDelegate: NSObject, URLSessionTaskDelega
     }
 }
 
-/// Owns a per-instance URLSession (used in tests) and invalidates it on deinit.
-private final class ManagedRedirectSession: Sendable {
-    let session: URLSession
-
-    init(configuration: URLSessionConfiguration) {
-        self.session = URLSession(configuration: configuration)
-    }
-
-    deinit {
-        session.finishTasksAndInvalidate()
-    }
-}
-
 extension HubApi {
     /// Sends a HEAD request using `dataTask(with:)` and a per-task redirect delegate
     /// instead of `data(for:)`.
@@ -1633,6 +1643,32 @@ extension HubApi {
 }
 #endif
 
+extension HubApi {
+    func makeGetRequest(for url: URL) async throws -> URLRequest {
+        var request = URLRequest(url: url)
+        if let token = try await tokenProvider.getToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let configuration = urlSession.configuration
+        if request.hasCredentials || configuration.hasCredentialHeaders {
+            request.keepOutOfURLCache(in: configuration)
+        }
+        return request
+    }
+
+    func makeHeadRequest(for url: URL, in configuration: URLSessionConfiguration) async throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        if let token = try await tokenProvider.getToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if request.hasCredentials || configuration.hasCredentialHeaders {
+            request.keepOutOfURLCache(in: configuration)
+        }
+        return request
+    }
+}
 private actor HubRepoIDCacheActor {
     private var values: [String: HuggingFace.Repo.ID] = [:]
 
