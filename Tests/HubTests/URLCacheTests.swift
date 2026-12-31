@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
 
+@testable import Hub
+
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -9,8 +11,6 @@ import Glibc
 #elseif canImport(Darwin)
 import Darwin
 #endif
-
-@testable import Hub
 
 /// Tests that HubApi keeps tokens and private responses out of URLCache.
 final class URLCacheTests: XCTestCase {
