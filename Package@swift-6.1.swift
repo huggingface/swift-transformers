@@ -28,7 +28,7 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-xet.git", "0.2.0"..<"2.0.0"),
         .package(
             url: "https://github.com/huggingface/swift-huggingface.git",
-            "0.9.0"..<"2.0.0",
+            from: "1.0.4",
             traits: [
                 .defaults,
                 .trait(name: "Xet", condition: .when(traits: ["Xet"])),
