@@ -100,6 +100,7 @@ public struct HubApi: Sendable {
     var useOfflineMode: Bool?
     private let hostURL: URL
     private let tokenProvider: TokenProvider
+    private let customRedirectSession: ManagedRedirectSession?
     private let foregroundCachedClient: HubClient
     private let foregroundUncachedClient: HubClient
     #if !canImport(FoundationNetworking)
@@ -151,12 +152,33 @@ public struct HubApi: Sendable {
         useBackgroundSession: Bool = false,
         useOfflineMode: Bool? = nil
     ) {
+        self.init(
+            downloadBase: downloadBase,
+            cache: cache,
+            hfToken: hfToken,
+            endpoint: endpoint,
+            useBackgroundSession: useBackgroundSession,
+            useOfflineMode: useOfflineMode,
+            redirectSessionConfiguration: nil
+        )
+    }
+
+    internal init(
+        downloadBase: URL? = nil,
+        cache: HubCache? = .default,
+        hfToken: String? = nil,
+        endpoint: String? = nil,
+        useBackgroundSession: Bool = false,
+        useOfflineMode: Bool? = nil,
+        redirectSessionConfiguration: URLSessionConfiguration?
+    ) {
         tokenProvider =
             if let hfToken {
                 .fixed(token: hfToken)
             } else {
                 .environment
             }
+        self.customRedirectSession = redirectSessionConfiguration.map { ManagedRedirectSession(configuration: $0) }
         if let downloadBase {
             self.downloadBase = downloadBase
         } else {
@@ -468,9 +490,8 @@ public extension HubApi {
 
     /// Performs an HTTP HEAD request to retrieve metadata without downloading content.
     ///
-    /// Uses platform-specific redirect handling:
-    /// - Apple platforms: custom session that only allows relative redirects and blocks absolute redirects.
-    /// - Linux: default URLSession redirect handling.
+    /// Uses a dedicated session with relative-redirect handling that follows relative
+    /// same-origin redirects and stops on cross-origin or absolute redirects.
     ///
     /// - Parameter url: The URL to request
     /// - Returns: The HTTP response containing headers and status code
@@ -483,16 +504,18 @@ public extension HubApi {
         }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-        let response: URLResponse
-        #if canImport(FoundationNetworking)
-        // Linux: let URLSession handle redirects with default behavior.
-        (_, response) = try await URLSession.shared.data(for: request)
-        #else
-        // Apple platforms: use shared session with custom relative-redirect handling.
-        let session = await Self.redirectSession.get()
-        (_, response) = try await session.data(for: request)
-        #endif
-        guard let response = response as? HTTPURLResponse else { throw Hub.HubClientError.unexpectedError }
+        let redirectTarget: (session: URLSession, delegate: RedirectDelegate)
+        if let customRedirectSession {
+            redirectTarget = (customRedirectSession.session, customRedirectSession.delegate)
+        } else {
+            redirectTarget = await Self.redirectSession.get()
+        }
+
+        let response = try await Self.headResponse(
+            for: request,
+            using: redirectTarget.session,
+            delegate: redirectTarget.delegate
+        )
 
         switch response.statusCode {
         case 200..<400: break // Allow redirects to pass through to the redirect delegate
@@ -1354,9 +1377,16 @@ private extension FileManager {
     }
 }
 
-/// Only allow relative redirects and reject others
+/// Only allow relative same-origin redirects and reject others.
 /// Reference: https://github.com/huggingface/huggingface_hub/blob/b2c9a148d465b43ab90fab6e4ebcbbf5a9df27d4/src/huggingface_hub/file_download.py#L258
-private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var refusedResponses: [Int: HTTPURLResponse] = [:]
+
+    func takeRefusedResponse(for taskIdentifier: Int) -> HTTPURLResponse? {
+        lock.withLock { refusedResponses.removeValue(forKey: taskIdentifier) }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -1365,40 +1395,67 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         // Check if it's a redirect status code (300-399)
-        if (300...399).contains(response.statusCode) {
-            // Get the Location header
-            if let locationString = response.value(forHTTPHeaderField: "Location"),
-                let locationUrl = URL(string: locationString)
-            {
-                // Check if it's a relative redirect (no host component)
-                if locationUrl.host == nil {
-                    // For relative redirects, construct the new URL using the original request's base
-                    if let originalUrl = task.originalRequest?.url,
-                        var components = URLComponents(url: originalUrl, resolvingAgainstBaseURL: true)
-                    {
-                        // Update the path component with the relative path
-                        components.path = locationUrl.path
-                        components.query = locationUrl.query
-
-                        // Create new request with the resolved URL
-                        if let resolvedUrl = components.url {
-                            var newRequest = URLRequest(url: resolvedUrl)
-                            // Copy headers from original request
-                            if let headers = task.originalRequest?.allHTTPHeaderFields {
-                                for (key, value) in headers {
-                                    newRequest.setValue(value, forHTTPHeaderField: key)
-                                }
-                            }
-                            completionHandler(newRequest)
-                            return
-                        }
-                    }
+        if (300...399).contains(response.statusCode),
+            let locationString = response.value(forHTTPHeaderField: "Location"),
+            let locationUrl = URL(string: locationString),
+            locationUrl.scheme == nil,
+            locationUrl.host == nil,
+            let originalRequest = task.originalRequest,
+            let originalUrl = originalRequest.url,
+            let resolvedUrl = URL(string: locationString, relativeTo: response.url ?? originalUrl)?.absoluteURL,
+            haveSameOrigin(originalUrl, resolvedUrl)
+        {
+            var newRequest = request
+            newRequest.url = resolvedUrl
+            newRequest.httpMethod = originalRequest.httpMethod
+            newRequest.cachePolicy = originalRequest.cachePolicy
+            if let headers = originalRequest.allHTTPHeaderFields {
+                for (key, value) in headers {
+                    newRequest.setValue(value, forHTTPHeaderField: key)
                 }
             }
+            completionHandler(newRequest)
+            return
         }
 
-        // For all other cases (non-redirects or absolute redirects), prevent redirect
+        // For all other cases (non-redirects or absolute/cross-origin redirects), prevent redirect
+        // and remember the response in case URLSession drops it after an earlier redirect.
+        lock.withLock { refusedResponses[task.taskIdentifier] = response }
         completionHandler(nil)
+    }
+}
+
+/// Returns whether two URLs have the same scheme, host, and port,
+/// counting a missing port as the scheme's default port.
+func haveSameOrigin(_ first: URL, _ second: URL) -> Bool {
+    func origin(_ url: URL) -> (scheme: String?, host: String?, port: Int?) {
+        let scheme = url.scheme?.lowercased()
+        let defaultPort: Int? =
+            switch scheme {
+            case "http": 80
+            case "https": 443
+            default: nil
+            }
+        return (scheme, url.host?.lowercased(), url.port ?? defaultPort)
+    }
+    let a = origin(first)
+    let b = origin(second)
+    return a.scheme != nil && a.host != nil && a == b
+}
+
+/// Owns a per-instance redirect URLSession (used in tests) and invalidates it on deinit.
+private final class ManagedRedirectSession: Sendable {
+    let delegate: RedirectDelegate
+    let session: URLSession
+
+    init(configuration: URLSessionConfiguration) {
+        let delegate = RedirectDelegate()
+        self.delegate = delegate
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -1407,18 +1464,71 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable
 /// Lazily initializes and reuses a single URLSession across all HubApi instances
 /// to avoid resource exhaustion when running multiple tests or creating many instances.
 private actor RedirectSessionActor {
-    private var urlSession: URLSession?
+    private var entry: (session: URLSession, delegate: RedirectDelegate)?
 
-    func get() -> URLSession {
-        if let urlSession = urlSession {
-            return urlSession
+    func get() -> (session: URLSession, delegate: RedirectDelegate) {
+        if let entry {
+            return entry
         }
 
         // Create session once and reuse
         let redirectDelegate = RedirectDelegate()
         let session = URLSession(configuration: .default, delegate: redirectDelegate, delegateQueue: nil)
-        self.urlSession = session
-        return session
+        let created = (session: session, delegate: redirectDelegate)
+        self.entry = created
+        return created
+    }
+}
+
+extension HubApi {
+    private final class TaskIdentifierBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identifier: Int?
+
+        func set(_ id: Int) {
+            lock.withLock { identifier = id }
+        }
+
+        func get() -> Int? {
+            lock.withLock { identifier }
+        }
+    }
+
+    /// Sends a HEAD request using `dataTask(with:)` instead of `data(for:)`.
+    ///
+    /// On Apple platforms, when a refused redirect follows an earlier redirect,
+    /// `URLSession` can complete the task with neither a response nor an error,
+    /// which causes `data(for:)` to crash the process.
+    private static func headResponse(
+        for request: URLRequest,
+        using session: URLSession,
+        delegate: RedirectDelegate
+    ) async throws -> HTTPURLResponse {
+        let (results, continuation) = AsyncThrowingStream.makeStream(of: HTTPURLResponse.self)
+        let taskIdentifier = TaskIdentifierBox()
+        let task = session.dataTask(with: request) { _, response, error in
+            let refusedResponse = taskIdentifier.get().flatMap { delegate.takeRefusedResponse(for: $0) }
+            if let error {
+                continuation.finish(throwing: error)
+                return
+            }
+            guard let httpResponse = (response as? HTTPURLResponse) ?? refusedResponse else {
+                continuation.finish(throwing: Hub.HubClientError.unexpectedError)
+                return
+            }
+            continuation.yield(httpResponse)
+            continuation.finish()
+        }
+        taskIdentifier.set(task.taskIdentifier)
+        return try await withTaskCancellationHandler {
+            task.resume()
+            for try await response in results {
+                return response
+            }
+            throw URLError(.cancelled)
+        } onCancel: {
+            task.cancel()
+        }
     }
 }
 
