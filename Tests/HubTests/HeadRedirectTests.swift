@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
 
+@testable import Hub
+
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -9,8 +11,6 @@ import Glibc
 #elseif canImport(Darwin)
 import Darwin
 #endif
-
-@testable import Hub
 
 /// Tests relative same-origin redirect handling, cross-origin refusal,
 /// and reliable follow-then-refuse behavior in `HubApi.httpHead`.
