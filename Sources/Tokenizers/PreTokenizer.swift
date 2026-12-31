@@ -17,10 +17,23 @@ private let bertPreTokenizeRegex: NSRegularExpression = {
     return try! NSRegularExpression(pattern: pattern)
 }()
 
-/// Pre-compiled regex shared by ``WhitespacePreTokenizer``, ``PreTokenizerType/WhitespaceSplit``.
+/// Pre-compiled regex shared by ``WhitespaceSplitPreTokenizer``.
 private let whitespacePreTokenizeRegex: NSRegularExpression = {
     try! NSRegularExpression(pattern: #"\S+"#)
 }()
+
+/// Word characters for the `Whitespace` pre-tokenizer, matching `\w` in Hugging Face `tokenizers`:
+/// Alphabetic, decimal digits, connector punctuation, marks, and U+200C/U+200D.
+private func isWhitespaceWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+    if scalar.properties.isAlphabetic { return true }
+    if scalar.properties.numericType == .decimal { return true }
+    switch scalar.properties.generalCategory {
+    case .connectorPunctuation, .nonspacingMark, .spacingMark, .enclosingMark:
+        return true
+    default:
+        return scalar.value == 0x200C || scalar.value == 0x200D
+    }
+}
 
 /// Pre-compiled regex shared by ``PunctuationPreTokenizer``.
 private let punctuationPreTokenizeRegex: NSRegularExpression = {
@@ -151,7 +164,8 @@ struct PreTokenizerFactory {
         case .Punctuation: return PunctuationPreTokenizer(config: config)
         case .Digits: return DigitsPreTokenizer(config: config)
         case .Split: return try SplitPreTokenizer(config: config)
-        case .Whitespace, .WhitespaceSplit: return WhitespacePreTokenizer(config: config)
+        case .Whitespace: return WhitespacePreTokenizer(config: config)
+        case .WhitespaceSplit: return WhitespaceSplitPreTokenizer(config: config)
         case .Metaspace: return MetaspacePreTokenizer(config: config)
         case .BertPreTokenizer: return BertPreTokenizer(config: config)
         default: fatalError("Unsupported PreTokenizer type: \(typeName)")
@@ -183,6 +197,41 @@ class PreTokenizerSequence: PreTokenizer {
 }
 
 class WhitespacePreTokenizer: PreTokenizer {
+    required init(config: Config) {}
+
+    /// Equivalent to `\w+|[^\w\s]+`: drop whitespace, then keep word runs and other
+    /// non-whitespace runs as separate pieces.
+    /// https://github.com/huggingface/tokenizers/blob/main/tokenizers/src/pre_tokenizers/whitespace.rs
+    func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {
+        var pieces: [String] = []
+        var current = String.UnicodeScalarView()
+        var currentIsWord: Bool?
+
+        func flush() {
+            guard !current.isEmpty else { return }
+            pieces.append(String(current))
+            current = String.UnicodeScalarView()
+            currentIsWord = nil
+        }
+
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                flush()
+                continue
+            }
+            let isWord = isWhitespaceWordScalar(scalar)
+            if let currentIsWord, currentIsWord != isWord {
+                flush()
+            }
+            current.append(scalar)
+            currentIsWord = isWord
+        }
+        flush()
+        return pieces
+    }
+}
+
+class WhitespaceSplitPreTokenizer: PreTokenizer {
     required init(config: Config) {}
 
     func preTokenize(text: String, options: PreTokenizerOptions = [.firstSection]) -> [String] {

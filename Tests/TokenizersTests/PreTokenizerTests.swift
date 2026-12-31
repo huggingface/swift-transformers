@@ -12,23 +12,91 @@ import Testing
 
 @Suite("Pre-Tokenizer Tests")
 struct PreTokenizerTests {
-    @Test("Whitespace pre-tokenizer splits text by whitespace")
+    @Test("Whitespace pre-tokenizer isolates punctuation")
     func whitespacePreTokenizer() {
         let preTokenizer = WhitespacePreTokenizer(config: Config([String: Config]()))
 
+        // Expected pieces from Hugging Face `tokenizers` 0.22.2 `Whitespace`.
         #expect(
-            preTokenizer.preTokenize(text: "Hey friend!") == ["Hey", "friend!"]
+            preTokenizer.preTokenize(text: "Hey friend!") == ["Hey", "friend", "!"]
         )
         #expect(
             preTokenizer.preTokenize(text: "Hey friend!     How are you?!?") == [
-                "Hey", "friend!", "How", "are", "you?!?",
+                "Hey", "friend", "!", "How", "are", "you", "?!?",
             ]
         )
         #expect(
             preTokenizer.preTokenize(text: "   Hey,    friend,    what's up?  ") == [
+                "Hey", ",", "friend", ",", "what", "'", "s", "up", "?",
+            ]
+        )
+        #expect(
+            preTokenizer.preTokenize(text: "hello_world") == ["hello_world"]
+        )
+        #expect(
+            preTokenizer.preTokenize(text: "café résumé!") == ["café", "résumé", "!"]
+        )
+        #expect(
+            preTokenizer.preTokenize(text: "a\u{200C}b!") == ["a\u{200C}b", "!"]
+        )
+    }
+
+    @Test("WhitespaceSplit pre-tokenizer splits only on whitespace")
+    func whitespaceSplitPreTokenizer() throws {
+        let preTokenizer = try PreTokenizerFactory.fromConfig(config: Config(["type": "WhitespaceSplit"]))!
+
+        #expect(
+            preTokenizer.preTokenize(text: "Hey friend!", options: []) == ["Hey", "friend!"]
+        )
+        #expect(
+            preTokenizer.preTokenize(text: "Hey friend!     How are you?!?", options: []) == [
+                "Hey", "friend!", "How", "are", "you?!?",
+            ]
+        )
+        #expect(
+            preTokenizer.preTokenize(text: "   Hey,    friend,    what's up?  ", options: []) == [
                 "Hey,", "friend,", "what's", "up?",
             ]
         )
+    }
+
+    @Test("Whitespace and WhitespaceSplit factory types stay distinct")
+    func whitespaceFactoryTypes() throws {
+        let whitespace = try PreTokenizerFactory.fromConfig(config: Config(["type": "Whitespace"]))
+        let whitespaceSplit = try PreTokenizerFactory.fromConfig(config: Config(["type": "WhitespaceSplit"]))
+
+        #expect(whitespace?.preTokenize(text: "Hey friend!", options: []) == ["Hey", "friend", "!"])
+        #expect(whitespaceSplit?.preTokenize(text: "Hey friend!", options: []) == ["Hey", "friend!"])
+    }
+
+    @Test("A tokenizer.json Whitespace pre-tokenizer isolates punctuation")
+    func whitespaceTokenizerConfig() throws {
+        let vocab: [String: Int] = ["Hey": 0, "friend": 1, "!": 2, "friend!": 3, "<unk>": 4]
+        func makeTokenizer(preTokenizerType: String) throws -> Tokenizer {
+            let data = try JSONDecoder().decode(
+                Config.self,
+                from: JSONSerialization.data(withJSONObject: [
+                    "model": [
+                        "type": "BPE", "vocab": vocab, "merges": [String](), "unk_token": "<unk>",
+                        "ignore_merges": true,
+                    ],
+                    "pre_tokenizer": ["type": preTokenizerType],
+                ])
+            )
+            let tokenizerConfig = try JSONDecoder().decode(
+                Config.self,
+                from: JSONSerialization.data(withJSONObject: ["tokenizer_class": "GPT2Tokenizer", "unk_token": "<unk>"])
+            )
+            return try AutoTokenizer.from(tokenizerConfig: tokenizerConfig, tokenizerData: data)
+        }
+
+        let whitespace = try makeTokenizer(preTokenizerType: "Whitespace")
+        #expect(whitespace.tokenize(text: "Hey friend!") == ["Hey", "friend", "!"])
+        #expect(whitespace.encode(text: "Hey friend!", addSpecialTokens: false) == [0, 1, 2])
+
+        let whitespaceSplit = try makeTokenizer(preTokenizerType: "WhitespaceSplit")
+        #expect(whitespaceSplit.tokenize(text: "Hey friend!") == ["Hey", "friend!"])
+        #expect(whitespaceSplit.encode(text: "Hey friend!", addSpecialTokens: false) == [0, 3])
     }
 
     @Test("Punctuation pre-tokenizer separates punctuation")
