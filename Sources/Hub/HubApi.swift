@@ -100,6 +100,8 @@ public struct HubApi: Sendable {
     var useOfflineMode: Bool?
     private let hostURL: URL
     private let tokenProvider: TokenProvider
+    private let urlSession: URLSession
+    private let customRedirectSession: ManagedRedirectSession?
     private let foregroundCachedClient: HubClient
     private let foregroundUncachedClient: HubClient
     #if !canImport(FoundationNetworking)
@@ -151,12 +153,60 @@ public struct HubApi: Sendable {
         useBackgroundSession: Bool = false,
         useOfflineMode: Bool? = nil
     ) {
+        self.init(
+            downloadBase: downloadBase,
+            cache: cache,
+            hfToken: hfToken,
+            endpoint: endpoint,
+            useBackgroundSession: useBackgroundSession,
+            useOfflineMode: useOfflineMode,
+            urlSession: .shared,
+            useCustomRedirectSession: false
+        )
+    }
+
+    internal init(
+        downloadBase: URL? = nil,
+        cache: HubCache? = .default,
+        hfToken: String? = nil,
+        endpoint: String? = nil,
+        useBackgroundSession: Bool = false,
+        useOfflineMode: Bool? = nil,
+        urlSession: URLSession
+    ) {
+        self.init(
+            downloadBase: downloadBase,
+            cache: cache,
+            hfToken: hfToken,
+            endpoint: endpoint,
+            useBackgroundSession: useBackgroundSession,
+            useOfflineMode: useOfflineMode,
+            urlSession: urlSession,
+            useCustomRedirectSession: true
+        )
+    }
+
+    private init(
+        downloadBase: URL?,
+        cache: HubCache?,
+        hfToken: String?,
+        endpoint: String?,
+        useBackgroundSession: Bool,
+        useOfflineMode: Bool?,
+        urlSession: URLSession,
+        useCustomRedirectSession: Bool
+    ) {
         tokenProvider =
             if let hfToken {
                 .fixed(token: hfToken)
             } else {
                 .environment
             }
+        self.urlSession = urlSession
+        self.customRedirectSession =
+            useCustomRedirectSession
+            ? ManagedRedirectSession(configuration: urlSession.configuration)
+            : nil
         if let downloadBase {
             self.downloadBase = downloadBase
         } else {
@@ -438,13 +488,10 @@ public extension HubApi {
     /// - Returns: A tuple containing the response data and HTTP response
     /// - Throws: HubClientError for authentication, network, or HTTP errors
     func httpGet(for url: URL) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: url)
-        if let token = try await tokenProvider.getToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        let request = try await makeGetRequest(for: url)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await urlSession.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw Hub.HubClientError.unexpectedError
             }
@@ -476,20 +523,20 @@ public extension HubApi {
     /// - Returns: The HTTP response containing headers and status code
     /// - Throws: HubClientError if the page does not exist or is not accessible
     func httpHead(for url: URL) async throws -> HTTPURLResponse {
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        if let token = try await tokenProvider.getToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-
         let response: URLResponse
         #if canImport(FoundationNetworking)
         // Linux: let URLSession handle redirects with default behavior.
-        (_, response) = try await URLSession.shared.data(for: request)
+        let request = try await makeHeadRequest(for: url, in: urlSession.configuration)
+        (_, response) = try await urlSession.data(for: request)
         #else
         // Apple platforms: use shared session with custom relative-redirect handling.
-        let session = await Self.redirectSession.get()
+        let session: URLSession
+        if let customRedirectSession {
+            session = customRedirectSession.session
+        } else {
+            session = await Self.redirectSession.get()
+        }
+        let request = try await makeHeadRequest(for: url, in: session.configuration)
         (_, response) = try await session.data(for: request)
         #endif
         guard let response = response as? HTTPURLResponse else { throw Hub.HubClientError.unexpectedError }
@@ -1383,10 +1430,14 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable
                         // Create new request with the resolved URL
                         if let resolvedUrl = components.url {
                             var newRequest = URLRequest(url: resolvedUrl)
-                            // Copy headers from original request
-                            if let headers = task.originalRequest?.allHTTPHeaderFields {
-                                for (key, value) in headers {
-                                    newRequest.setValue(value, forHTTPHeaderField: key)
+                            if let originalRequest = task.originalRequest {
+                                newRequest.httpMethod = originalRequest.httpMethod
+                                newRequest.cachePolicy = originalRequest.cachePolicy
+                                // Copy headers from original request
+                                if let headers = originalRequest.allHTTPHeaderFields {
+                                    for (key, value) in headers {
+                                        newRequest.setValue(value, forHTTPHeaderField: key)
+                                    }
                                 }
                             }
                             completionHandler(newRequest)
@@ -1399,6 +1450,20 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable
 
         // For all other cases (non-redirects or absolute redirects), prevent redirect
         completionHandler(nil)
+    }
+}
+
+/// Owns a per-instance redirect URLSession (used in tests) and invalidates it on deinit.
+private final class ManagedRedirectSession: Sendable {
+    let session: URLSession
+
+    init(configuration: URLSessionConfiguration) {
+        let delegate = RedirectDelegate()
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
     }
 }
 
@@ -1419,6 +1484,33 @@ private actor RedirectSessionActor {
         let session = URLSession(configuration: .default, delegate: redirectDelegate, delegateQueue: nil)
         self.urlSession = session
         return session
+    }
+}
+
+extension HubApi {
+    func makeGetRequest(for url: URL) async throws -> URLRequest {
+        var request = URLRequest(url: url)
+        if let token = try await tokenProvider.getToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let configuration = urlSession.configuration
+        if request.hasCredentials || configuration.hasCredentialHeaders {
+            request.keepOutOfURLCache(in: configuration)
+        }
+        return request
+    }
+
+    func makeHeadRequest(for url: URL, in configuration: URLSessionConfiguration) async throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        if let token = try await tokenProvider.getToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if request.hasCredentials || configuration.hasCredentialHeaders {
+            request.keepOutOfURLCache(in: configuration)
+        }
+        return request
     }
 }
 
