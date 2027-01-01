@@ -106,6 +106,46 @@ final class LogitsProcessorTests: XCTestCase {
         XCTAssertTrue(keptCount >= 4, "High topP should keep most tokens")
     }
 
+    func testTopPWarperWithLargeVocabulary() async throws {
+        // Regression test for #436: scalar MLTensor comparisons crash in BNNS for
+        // vocabularies >= 131,072 tokens (e.g. Qwen's 151,936).
+        let vocabSize = 151_936
+        let inputIds = MLTensor(shape: [1, 1], scalars: [Int32(0)], scalarType: Int32.self)
+        var logits = [Float](repeating: -10.0, count: vocabSize)
+        logits[0] = 7.0
+        logits[65_535] = 8.5
+        logits[65_536] = 9.0
+        logits[131_071] = 9.5
+        logits[131_072] = 10.0
+        logits[vocabSize - 1] = 10.5
+
+        let warper = try TopPLogitsWarper(topP: 0.9, minTokensToKeep: 1)
+        let expectedKept: Set<Int> = [65_536, 131_071, 131_072, vocabSize - 1]
+
+        for shape in [[1, vocabSize], [1, 1, vocabSize]] {
+            let scores = MLTensor(shape: shape, scalars: logits, scalarType: Float.self)
+            for _ in 0..<5 {
+                let result = await warper(inputIds, scores)
+                let resultArray = await result.shapedArray(of: Float.self).scalars
+                XCTAssertEqual(resultArray.count, vocabSize)
+
+                let keptIndices = Set(resultArray.indices.filter { !(resultArray[$0].isInfinite && resultArray[$0] < 0) })
+                XCTAssertEqual(keptIndices, expectedKept, "Shape \(shape) kept indices mismatch")
+                for idx in expectedKept {
+                    XCTAssertEqual(resultArray[idx], logits[idx], accuracy: accuracy)
+                }
+            }
+        }
+
+        // Verify minTokensToKeep preserves at least 5 tokens even with a tight topP threshold
+        let strictWarper = try TopPLogitsWarper(topP: 0.5, minTokensToKeep: 5)
+        let scores = MLTensor(shape: [1, vocabSize], scalars: logits, scalarType: Float.self)
+        let strictResult = await strictWarper(inputIds, scores)
+        let strictArray = await strictResult.shapedArray(of: Float.self).scalars
+        let strictKept = Set(strictArray.indices.filter { !(strictArray[$0].isInfinite && strictArray[$0] < 0) })
+        XCTAssertEqual(strictKept, Set([65_535, 65_536, 131_071, 131_072, vocabSize - 1]))
+    }
+
     // MARK: - Repetition Penalty Tests
 
     func testRepetitionPenaltyProcessor() async throws {
@@ -271,6 +311,47 @@ final class LogitsProcessorTests: XCTestCase {
         // Most or all tokens should remain
         let nonInfiniteCount = resultArray.filter { !$0.isInfinite }.count
         XCTAssertGreaterThanOrEqual(nonInfiniteCount, 4, "With low minP, most tokens should pass")
+    }
+
+    func testMinPWarperWithLargeVocabulary() async throws {
+        // Regression test for #436: broadcast MLTensor comparisons crash in BNNS for
+        // vocabularies >= 131,072 tokens (e.g. Qwen's 151,936).
+        let vocabSize = 151_936
+        let inputIds = MLTensor(shape: [1, 1], scalars: [Int32(0)], scalarType: Int32.self)
+        var logits = [Float](repeating: -10.0, count: vocabSize)
+        logits[0] = 7.0
+        logits[65_535] = 8.5
+        logits[65_536] = 9.0
+        logits[131_071] = 9.5
+        logits[131_072] = 10.0
+        logits[vocabSize - 1] = 10.5
+
+        // With minP = 0.25, tokens within ln(4) ~= 1.386 of max logit (10.5) pass: 9.5, 10.0, 10.5
+        let warper = try MinPLogitsWarper(minP: 0.25, minTokensToKeep: 1)
+        let expectedKept: Set<Int> = [131_071, 131_072, vocabSize - 1]
+
+        for shape in [[1, vocabSize], [1, 1, vocabSize]] {
+            let scores = MLTensor(shape: shape, scalars: logits, scalarType: Float.self)
+            for _ in 0..<5 {
+                let result = await warper(inputIds, scores)
+                let resultArray = await result.shapedArray(of: Float.self).scalars
+                XCTAssertEqual(resultArray.count, vocabSize)
+
+                let keptIndices = Set(resultArray.indices.filter { !(resultArray[$0].isInfinite && resultArray[$0] < 0) })
+                XCTAssertEqual(keptIndices, expectedKept, "Shape \(shape) kept indices mismatch")
+                for idx in expectedKept {
+                    XCTAssertEqual(resultArray[idx], logits[idx], accuracy: accuracy)
+                }
+            }
+        }
+
+        // Verify minTokensToKeep preserves at least 5 tokens even with a tight minP threshold
+        let strictWarper = try MinPLogitsWarper(minP: 0.9, minTokensToKeep: 5)
+        let scores = MLTensor(shape: [1, vocabSize], scalars: logits, scalarType: Float.self)
+        let strictResult = await strictWarper(inputIds, scores)
+        let strictArray = await strictResult.shapedArray(of: Float.self).scalars
+        let strictKept = Set(strictArray.indices.filter { !(strictArray[$0].isInfinite && strictArray[$0] < 0) })
+        XCTAssertEqual(strictKept, Set([65_535, 65_536, 131_071, 131_072, vocabSize - 1]))
     }
 
     func testMinPWarperInvalidParameters() {
