@@ -62,8 +62,14 @@ public struct MinPLogitsWarper: LogitsProcessor {
         // Calculate the actual min_p threshold by scaling min_p with the top token's probability
         let scaledMinP = topProbs * minP
 
+        // Expand threshold to match probs shape to avoid a BNNS crash when
+        // broadcasting comparisons over 131,072+ elements (#436).
+        var thresholdMultiples = Array(repeating: 1, count: probs.rank)
+        thresholdMultiples[probs.rank - 1] = vocabSize
+        let scaledMinPExpanded = scaledMinP.tiled(multiples: thresholdMultiples)
+
         // Create a mask for tokens that have a probability less than the scaled min_p
-        let tokensToRemove = probs .< scaledMinP
+        let tokensToRemove = probs .< scaledMinPExpanded
 
         // Keep at least min_tokens_to_keep tokens (clip k to vocab size if needed)
         let k = min(minTokensToKeep, vocabSize)

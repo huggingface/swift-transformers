@@ -86,8 +86,20 @@ public struct TopPLogitsWarper: LogitsProcessor {
 
         // Create mask in sorted order:
         // Remove if: position >= minTokensToKeep AND cumsum_shifted > topP
-        let beyondMinimum = positions .>= Float(minTokensToKeep)
-        let exceedsThreshold = cumulativeProbsShifted .> topP
+        // Expand scalars to match tensor shapes to avoid a BNNS crash when
+        // broadcasting comparisons over 131,072+ elements (#436).
+        let minTokensTensor = MLTensor(
+            repeating: Float(minTokensToKeep),
+            shape: positions.shape,
+            scalarType: Float.self
+        )
+        let topPTensor = MLTensor(
+            repeating: topP,
+            shape: cumulativeProbsShifted.shape,
+            scalarType: Float.self
+        )
+        let beyondMinimum = positions .>= minTokensTensor
+        let exceedsThreshold = cumulativeProbsShifted .> topPTensor
         let removeMaskSorted = beyondMinimum .& exceedsThreshold
 
         // Apply filter value in sorted space
